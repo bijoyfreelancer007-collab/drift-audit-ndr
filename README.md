@@ -44,9 +44,10 @@ mkdir -p ~/esorics/code && cp scripts/* ~/esorics/code/ && cd ~/esorics/code
 | 5. All simulations of the paper | `bash 14_rerun_v3.sh` | `~/esorics/results/v3/` |
 | 6. Baseline defences and causal thresholds | `bash 15_defences.sh` | `~/esorics/results/def/` |
 | 7. Detectors on UGR'16's real labelled traffic (July-August 2016) | `bash 16_label_run.sh` (uses `16_label_check.py`) | `~/esorics/results/labels/` |
-| 8. Figures | `python3 paper_figures.py ~/esorics/results/v3 --outdir figs` | `figs/fig1..fig4` |
+| 8. Autoencoder detector, and fully causal runs (thresholds and audit limit fitted on the first 28 days) | `bash 17_final.sh` | `~/esorics/results/final/` |
+| 9. Figures | `python3 paper_figures.py ~/esorics/results/v3 --outdir figs` | `figs/fig1..fig4` |
 
-Steps 1, 4, 5, 6 and 7 start in the background and write their progress to `~/esorics/logs/`.
+Steps 1, 4, 5, 6, 7 and 8 start in the background and write their progress to `~/esorics/logs/`.
 A single simulation can also be run directly, for example:
 
 ```bash
@@ -64,6 +65,8 @@ python3 08_sim.py --dataset cesnet --panel ~/esorics/data/cesnet/panel --out out
 * `--ramp-days`: days the attacker takes to reach its goal; `0` = at once, `-1` = audit-aware attacker.
 * `--W`, `--kappa`, `--seed`: training window (days), CUSUM slack, random seed.
 * `--cal-days N`: set the alert thresholds on the first N evaluated days only (causal calibration).
+* `--audit-cal-days N`: likewise for the audit limit.
+* `--dets d1,pca,ae`: detectors (robust z, PCA subspace, per-host autoencoder).
 
 ## Results
 
@@ -82,6 +85,8 @@ python3 08_sim.py --dataset cesnet --panel ~/esorics/data/cesnet/panel --out out
 `results/analyst_model.csv` and `results/table4_defences.csv` are the derived tables used in the text.
 `results/labels/` holds step 7: `label_counts.csv` (labelled host-hours by kind and direction) and
 `label_check.csv` (recall, recall at equal cost, AUC and lift of each detector and policy per label kind).
+`results/final/` holds step 8: `ugr_ae` and `ces_ae` (the autoencoder) and `ugr_causal` and `ces_causal`
+(thresholds and audit limit fitted on the first 28 evaluated days).
 
 ## Citation
 

@@ -436,7 +436,96 @@ class PCASub:
         return np.log((R ** 2).sum(axis=-1) + 1e-3)
 
 
-DETECTORS = {"d1": RobustZ, "pca": PCASub}
+class AutoEnc:
+    """Per-host autoencoder on the same robust-standardised log features as PCA: F -> 8 (tanh) -> 3 ->
+    8 (tanh) -> F, trained by full-batch Adam on the host's training window; raw score = log
+    reconstruction error. Vectorised over hosts. Each daily retraining starts from the previous day's
+    weights (warm start, as an online detector would), with fewer epochs than the first training."""
+    name = "ae"
+    sizes = (8, 3)
+
+    def __init__(self):
+        self.w = None
+        self.rng = np.random.default_rng(12345)
+
+    def _init(self, H, F):
+        h1, h2 = self.sizes
+        dims = [(F, h1), (h1, h2), (h2, h1), (h1, F)]
+        self.w = []
+        for a, b in dims:
+            self.w.append((self.rng.normal(0, np.sqrt(1.0 / a), (H, a, b)).astype(np.float32),
+                           np.zeros((H, 1, b), np.float32)))
+        self.m = [(np.zeros_like(W), np.zeros_like(b)) for W, b in self.w]
+        self.v = [(np.zeros_like(W), np.zeros_like(b)) for W, b in self.w]
+        self.t = 0
+
+    def _forward(self, Z):
+        acts = [Z]
+        x = Z
+        for i, (W, b) in enumerate(self.w):
+            x = np.matmul(x, W) + b
+            if i in (0, 2):
+                x = np.tanh(x)
+            acts.append(x)
+        return acts
+
+    def _train(self, Z, M, epochs, lr=0.01):
+        Mw = (M / np.maximum(M.sum(axis=1, keepdims=True), 1))[..., None].astype(np.float32)
+        for _ in range(epochs):
+            acts = self._forward(Z)
+            g = 2.0 * (acts[-1] - Z) * Mw                           # d loss / d output, per host mean
+            grads = [None] * 4
+            for i in range(3, -1, -1):
+                W, b = self.w[i]
+                grads[i] = (np.matmul(acts[i].transpose(0, 2, 1), g), g.sum(axis=1, keepdims=True))
+                if i > 0:
+                    g = np.matmul(g, W.transpose(0, 2, 1))
+                    if i - 1 in (0, 2):
+                        g = g * (1.0 - acts[i] ** 2)
+            self.t += 1
+            for i in range(4):
+                for j in range(2):
+                    gr = grads[i][j]
+                    m = 0.9 * self.m[i][j] + 0.1 * gr
+                    v = 0.999 * self.v[i][j] + 0.001 * gr * gr
+                    self.m[i] = (m, self.m[i][1]) if j == 0 else (self.m[i][0], m)
+                    self.v[i] = (v, self.v[i][1]) if j == 0 else (self.v[i][0], v)
+                    step = lr * (m / (1 - 0.9 ** self.t)) / (np.sqrt(v / (1 - 0.999 ** self.t)) + 1e-7)
+                    W, b = self.w[i]
+                    self.w[i] = (W - step, b) if j == 0 else (W, b - step)
+
+    def fit(self, X, M, prm):
+        H, N, F = X.shape
+        Xm = np.where(M[..., None], X, np.nan)
+        med = np.nan_to_num(np.nanmedian(Xm, axis=1))
+        scale = np.maximum(np.nan_to_num(1.4826 * np.nanmedian(np.abs(Xm - med[:, None, :]), axis=1), nan=1.0),
+                           prm["min_scale"])
+        Z = ((X - med[:, None, :]) / scale[:, None, :]).astype(np.float32)
+        Z = np.where(M[..., None], Z, 0.0).astype(np.float32)
+        first = self.w is None or self.w[0][0].shape[0] != H
+        if first:
+            self._init(H, F)
+        few = M.sum(axis=1) < prm["min_train"]                  # too little data: keep yesterday's weights
+        prev = [(W.copy(), b.copy()) for W, b in self.w] if (few.any() and not first) else None
+        self._train(Z, M, prm.get("ae_epochs_first", 300) if first else prm.get("ae_epochs", 30))
+        if prev is not None:
+            for i, (W, b) in enumerate(self.w):
+                W[few], b[few] = prev[i][0][few], prev[i][1][few]
+        model = {"med": med, "scale": scale,
+                 "w": [(W.copy(), b.copy()) for W, b in self.w]}
+        return set_threshold(model, self.raw(model, X), M, prm, self.name)
+
+    def raw(self, model, X):
+        Z = ((X - model["med"][:, None, :]) / model["scale"][:, None, :]).astype(np.float32)
+        x = Z
+        for i, (W, b) in enumerate(model["w"]):
+            x = np.matmul(x, W) + b
+            if i in (0, 2):
+                x = np.tanh(x)
+        return np.log(((x - Z) ** 2).sum(axis=-1) + 1e-3)
+
+
+DETECTORS = {"d1": RobustZ, "pca": PCASub, "ae": AutoEnc}
 
 
 # ---------------------------------------------------------------------------------------- attack
@@ -523,6 +612,7 @@ def simulate(data, det_name, policy, audit, scenario, T, prm, pop, c, keep_exces
     Eh = np.full((H, D, wpd), np.nan, np.float32) if policy == "trimmed" else None   # normalised scores
     level = np.zeros((H, D), np.float32)
     flagged_days = np.zeros(H, np.int64)
+    n_flags = np.zeros(H, np.int64)                     # new flags raised on evaluated days
     first_flag = np.full(H, -1)
     flag_after = np.full(H, -1)
     model = det.fit(X[:, :W].reshape(H, -1, F), base_inc[:, :W].reshape(H, -1), prm)
@@ -678,6 +768,8 @@ def simulate(data, det_name, policy, audit, scenario, T, prm, pop, c, keep_exces
                 start_q[ta] = np.minimum(start_q[ta], max(0, d - W + 1))
                 trig |= ta
             for h in np.nonzero(trig & (flag_since < 0))[0]:
+                if d >= d0:
+                    n_flags[h] += 1
                 quar[h, start_q[h]:d + 1] = True
                 flag_since[h], qstart[h] = d, start_q[h]
                 if first_flag[h] < 0:
@@ -717,7 +809,7 @@ def simulate(data, det_name, policy, audit, scenario, T, prm, pop, c, keep_exces
                     if isinstance(new[k], np.ndarray) and new[k].shape[:1] == (H,):
                         new[k][keep] = model[k][keep]
             model = new
-    out = {"alerts": alerts, "caused": caused, "level": level, "flagged_days": flagged_days,
+    out = {"alerts": alerts, "caused": caused, "level": level, "flagged_days": flagged_days, "n_flags": n_flags,
            "first_flag": first_flag, "flag_after": flag_after, "act": act_all, "excess": excess}
     if scenario:
         out["a0"] = a0
@@ -840,6 +932,8 @@ def main():
     ap.add_argument("--min-active", type=int, default=3, help="active windows needed for a daily summary")
     ap.add_argument("--max-blacklist-frac", type=float, default=0.01)
     ap.add_argument("--dataset", default="ugr16", choices=["ugr16", "cesnet"])
+    ap.add_argument("--audit-cal-days", type=int, default=0,
+                    help="fit the audit limit on population hosts over the first N days after the warm-up only")
     ap.add_argument("--cal-days", type=int, default=0,
                     help="set thresholds on the first N days after the warm-up only (0 = all days)")
     ap.add_argument("--trim-q", type=float, default=0.10, help="trimmed policy: share of highest-scoring hours dropped")
@@ -873,8 +967,9 @@ def main():
         ref, every = spec["ref"], spec["every"]
         lim = {}
         if ref in ("pop", "popz", "host", "combo"):            # combo: each part gets half the budget
-            lim["cusum"], n1 = calibrate_audit(pdeltas, pop_m, pop_s, prm, args.W, "pop" if ref == "combo" else ref,
-                                               every * (2 if ref == "combo" else 1))
+            ae = (args.W + prm["burn_in"] + args.audit_cal_days) if args.audit_cal_days > 0 else pdeltas.shape[1]
+            lim["cusum"], n1 = calibrate_audit(pdeltas[:, :ae], pop_m[:ae], pop_s[:ae], prm, args.W,
+                                               "pop" if ref == "combo" else ref, every * (2 if ref == "combo" else 1))
         if ref in ("anchor", "combo"):
             lim["anchor"], n2 = calibrate_anchor(U, m_a, pactive, prm, args.W, every * (2 if ref == "combo" else 1))
         GLOBAL["lims"][(ref, every)] = lim
@@ -930,6 +1025,7 @@ def main():
                       "benign_alerts_per_host_week": float(al.sum() / max(actday.sum(), 1) * 7),
                       "hosts_ever_flagged": int((res["first_flag"] >= 0).sum()),
                       "flagged_host_days_frac": float(res["flagged_days"].sum() / max(actday.sum(), 1)),
+                      "host_days_per_flag": float(actday.sum() / max(res["n_flags"].sum(), 1)),
                       "median_c": float(np.median(GLOBAL["c_star"][(d, p)]))})
         per_day = al.sum(axis=(0, 2)) / np.maximum(actday.sum(axis=0), 1)
         for i, v in enumerate(per_day):
