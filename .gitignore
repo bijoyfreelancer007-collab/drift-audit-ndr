@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.parquet
+*.tar
+*.tar.gz
+data/
+logs/
