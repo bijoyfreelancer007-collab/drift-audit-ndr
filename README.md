@@ -43,9 +43,10 @@ mkdir -p ~/esorics/code && cp scripts/* ~/esorics/code/ && cd ~/esorics/code
 | 4. CESNET-TimeSeries24 panel | `bash 13_cesnet_run.sh` (uses `13_cesnet_extract.py`) | `~/esorics/data/cesnet/` |
 | 5. All simulations of the paper | `bash 14_rerun_v3.sh` | `~/esorics/results/v3/` |
 | 6. Baseline defences and causal thresholds | `bash 15_defences.sh` | `~/esorics/results/def/` |
-| 7. Figures | `python3 paper_figures.py ~/esorics/results/v3 --outdir figs` | `figs/fig1..fig4` |
+| 7. Detectors on UGR'16's real labelled traffic (July-August 2016) | `bash 16_label_run.sh` (uses `16_label_check.py`) | `~/esorics/results/labels/` |
+| 8. Figures | `python3 paper_figures.py ~/esorics/results/v3 --outdir figs` | `figs/fig1..fig4` |
 
-Steps 1, 4, 5 and 6 start in the background and write their progress to `~/esorics/logs/`.
+Steps 1, 4, 5, 6 and 7 start in the background and write their progress to `~/esorics/logs/`.
 A single simulation can also be run directly, for example:
 
 ```bash
@@ -79,6 +80,8 @@ python3 08_sim.py --dataset cesnet --panel ~/esorics/data/cesnet/panel --out out
 `*_def` (trimmed and clipped retraining at their default settings), `*_strong` (25% trimmed, k = 2) and
 `*_cal28` (thresholds fitted on the first 28 evaluated days). `results/sensitivity_table_v3.csv`,
 `results/analyst_model.csv` and `results/table4_defences.csv` are the derived tables used in the text.
+`results/labels/` holds step 7: `label_counts.csv` (labelled host-hours by kind and direction) and
+`label_check.csv` (recall, recall at equal cost, AUC and lift of each detector and policy per label kind).
 
 ## Citation
 
