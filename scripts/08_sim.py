@@ -257,10 +257,106 @@ def inject_cesnet(raw_d, act_d, level, scenario, sub):
     return x
 
 
+LANL_BASE = ["o_flows", "o_bytes", "o_pkts", "o_npeer", "o_ndport", "o_admin", "o_udp", "i_flows", "i_bytes",
+             "i_npeer"]
+LANL_RISK = ["o_flows", "o_bytes", "o_pkts", "o_npeer", "o_ndport", "o_admin"]
+
+
+def load_lanl(args):
+    """LANL enterprise flows, from 18_lanl_extract.py: panel.parquet (hour, host, LANL_BASE) and hosts.csv.
+    Hosts active (as a source) for >= 4 hours on >= ces_min_days4h of the days; computers named in the
+    red-team file are excluded."""
+    pdir = args.panel if os.path.isdir(args.panel) else os.path.dirname(args.panel)
+    panel = pd.read_parquet(os.path.join(pdir, "panel.parquet"))
+    hs = pd.read_csv(os.path.join(pdir, "hosts.csv"))
+    ok = hs[(hs.days_ge4h >= args.ces_min_days4h) & ~hs.redteam.astype(bool)]
+    hosts = np.array(sorted(ok.host.unique()))
+    print(f"[lanl] {len(hosts)} hosts active >= 4 h on >= {args.ces_min_days4h:.0%} of days "
+          f"({int(hs.redteam.astype(bool).sum())} red-team computers excluded)", flush=True)
+    hour_seen = np.zeros(int(panel.hour.max()) + 1, bool)
+    hour_seen[panel.hour[panel.o_flows > 0].unique()] = True
+    D_all = len(hour_seen) // 24
+    cover = hour_seen[:D_all * 24].reshape(D_all, 24).sum(axis=1)
+    days = np.flatnonzero(cover >= args.min_day_cover * 24)
+    dpos = pd.Series(np.arange(len(days)), index=days)
+    rng = np.random.default_rng(args.seed)
+    nv = min(args.victims, len(hosts) // 2 if args.dev else len(hosts))
+    victims = np.sort(rng.choice(hosts, nv, replace=False))
+    vset = set(victims.tolist())
+    pop = np.array([h for h in hosts if h not in vset])
+    if args.max_pop and len(pop) > args.max_pop:
+        pop = np.sort(rng.choice(pop, args.max_pop, replace=False))
+    pset = set(pop.tolist())
+    print(f"[lanl] days with data {len(days)}  hosts {len(hosts)}  victims {len(victims)}  "
+          f"population {len(pop)}  window 60 min", flush=True)
+    t = panel[(panel.o_flows > 0) & (panel.host.isin(vset) | panel.host.isin(pset))]
+    t = t[np.isin(t.hour.values // 24, days)]
+    di = dpos.loc[t.hour.values // 24].values
+    w = (t.hour.values % 24).astype(int)
+    v = t.host.isin(vset).values
+    raw = np.zeros((len(victims), len(days), 24, len(BASE)), np.float32)
+    vpos = pd.Series(np.arange(len(victims)), index=victims)
+    raw[vpos.loc[t.host.values[v]].values, di[v], w[v]] = t.loc[v, BASE].values.astype(np.float32)
+    P = np.full((len(pop), len(days), len(FEATS)), np.nan, np.float32)
+    ppos = pd.Series(np.arange(len(pop)), index=pop)
+    p = ~v
+    q = pd.DataFrame(np.log1p(t.loc[p, BASE].values.astype(np.float32)), columns=FEATS)
+    q["h"], q["di"] = ppos.loc[t.host.values[p]].values, di[p]
+    g = q.groupby(["h", "di"])
+    cnt = g.size()
+    med = g[FEATS].mean()[cnt >= args.min_active]
+    idx = med.index.to_frame(index=False)
+    P[idx.h.values, idx.di.values, :] = med.values.astype(np.float32)
+    return {"raw": raw, "days": days, "victims": victims, "pop_daily": P, "wpd": 24, "sub": 12}
+
+
+def inject_lanl(raw_d, act_d, level, scenario, sub):
+    """As inject(), on LANL features (exact hourly distinct counts). exfil: one flow per 5 MB (1..12 per
+    hour) to one new peer; scan: k new internal targets per active hour on port 445."""
+    x = raw_d.copy()
+    L = (level[:, None] * act_d).astype(np.float32)
+    on = (L > 0).astype(np.float32)
+    if scenario == "exfil":
+        conns = np.clip(np.ceil(L / 5e6), 1, sub) * on
+        x[..., B["o_bytes"]] += L
+        x[..., B["o_pkts"]] += L / 1400.0 + 2 * conns
+        x[..., B["o_flows"]] += conns
+        x[..., B["o_npeer"]] += on
+        x[..., B["i_flows"]] += conns
+        x[..., B["i_bytes"]] += (L / 1400.0) * 60.0
+        x[..., B["i_npeer"]] += on
+    else:
+        base = np.floor(level)[:, None] * act_d
+        frac = (level - np.floor(level))[:, None]
+        rank = np.cumsum(act_d, axis=1) - 1
+        nact = act_d.sum(axis=1, keepdims=True)
+        extra = act_d & (rank < np.round(frac * nact))
+        k = (base + extra).astype(np.float32)
+        x[..., B["o_flows"]] += k
+        x[..., B["o_npeer"]] += k
+        x[..., B["o_ndport"]] += np.minimum(k, 1)
+        x[..., B["o_admin"]] += k
+        x[..., B["o_pkts"]] += 2 * k
+        x[..., B["o_bytes"]] += 120 * k
+        x[..., B["i_flows"]] += np.round(0.2 * k)
+        x[..., B["i_npeer"]] += np.round(0.2 * k)
+        x[..., B["i_bytes"]] += 100 * np.round(0.2 * k)
+    return x
+
+
 def use_dataset(name):
     """Switch the module to a dataset profile (before workers fork, so they inherit it)."""
     global BASE, FEATS, B, RISK, RISK_IDX, GOAL, load, features, inject
     if name == "ugr16":
+        return
+    if name == "lanl":
+        BASE = list(LANL_BASE)
+        FEATS = list(LANL_BASE)
+        B = {f: i for i, f in enumerate(BASE)}
+        RISK = list(LANL_RISK)
+        RISK_IDX = [FEATS.index(f) for f in RISK]
+        GOAL = {"exfil": "o_bytes", "scan": "o_admin"}
+        load, features, inject = load_lanl, features_cesnet, inject_lanl
         return
     if name != "cesnet":
         raise SystemExit(f"unknown dataset {name}")
@@ -931,7 +1027,7 @@ def main():
     ap.add_argument("--min-day-cover", type=float, default=0.7)
     ap.add_argument("--min-active", type=int, default=3, help="active windows needed for a daily summary")
     ap.add_argument("--max-blacklist-frac", type=float, default=0.01)
-    ap.add_argument("--dataset", default="ugr16", choices=["ugr16", "cesnet"])
+    ap.add_argument("--dataset", default="ugr16", choices=["ugr16", "cesnet", "lanl"])
     ap.add_argument("--audit-cal-days", type=int, default=0,
                     help="fit the audit limit on population hosts over the first N days after the warm-up only")
     ap.add_argument("--cal-days", type=int, default=0,

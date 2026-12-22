@@ -45,7 +45,8 @@ mkdir -p ~/esorics/code && cp scripts/* ~/esorics/code/ && cd ~/esorics/code
 | 6. Baseline defences and causal thresholds | `bash 15_defences.sh` | `~/esorics/results/def/` |
 | 7. Detectors on UGR'16's real labelled traffic (July-August 2016) | `bash 16_label_run.sh` (uses `16_label_check.py`) | `~/esorics/results/labels/` |
 | 8. Autoencoder detector, and fully causal runs (thresholds and audit limit fitted on the first 28 days) | `bash 17_final.sh` | `~/esorics/results/final/` |
-| 9. Figures | `python3 paper_figures.py ~/esorics/results/v3 --outdir figs` | `figs/fig1..fig4` |
+| 9. LANL enterprise flows: coverage check only (Section 5) | `python3 18_lanl_extract.py` | `results/lanl_daily_coverage.csv` |
+| 10. Figures | `python3 paper_figures.py ~/esorics/results/v3 --outdir figs` | `figs/fig1..fig4` |
 
 Steps 1, 4, 5, 6, 7 and 8 start in the background and write their progress to `~/esorics/logs/`.
 A single simulation can also be run directly, for example:
